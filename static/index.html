@@ -48,10 +48,10 @@
         <path d="M12 16V4m0 0L7 9m5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"
               fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
-      <p class="dz-title">Drop a short here</p>
+      <p class="dz-title">Drop one or more shorts here</p>
       <p class="dz-sub">MP4 / MOV / WEBM, or a PNG / JPG still — everything stays local</p>
-      <button class="btn btn-primary" id="pick">Choose file</button>
-      <input id="file" type="file" accept="video/*,image/*" hidden />
+      <button class="btn btn-primary" id="pick">Choose files</button>
+      <input id="file" type="file" accept="video/*,image/*" multiple hidden />
     </div>
   </section>
 
@@ -74,6 +74,7 @@
       <div class="canvas-wrap" id="canvas-wrap">
         <canvas id="preview"></canvas>
         <div class="badge-outline" id="badge-outline" hidden></div>
+        <div class="area-layer" id="area-layer"></div>
       </div>
 
       <div class="detect" id="detect-line">
@@ -87,14 +88,39 @@
 
       <div class="control-block">
         <label class="switch">
+          <input type="checkbox" id="badge-auto" checked />
+          <span>Remove OpusClip badge <em>found automatically</em></span>
+        </label>
+        <div class="areas">
+          <div class="areas-head">
+            <span>Extra areas</span>
+            <button class="btn btn-ghost btn-sm" id="mark-area" type="button">+ Mark area</button>
+          </div>
+          <p class="muted small" id="areas-hint">Your own logo, a caption or a sticker: drag a box over it on the preview. The same areas apply to every file.</p>
+          <ol class="areas-list" id="areas-list"></ol>
+        </div>
+        <label class="switch">
           <input type="checkbox" id="temporal" checked />
           <span>Temporal smoothing <em>reduces shimmer on hair</em></span>
+        </label>
+        <label class="field">
+          <span>Speed</span>
+          <select id="speed">
+            <option value="turbo">Turbo · fastest, reuses fills the most</option>
+            <option value="balanced" selected>Balanced · much faster, same look</option>
+            <option value="quality">Max quality · model on every frame (slow)</option>
+          </select>
         </label>
         <label class="field">
           <span>Inpainting model</span>
           <select id="model"></select>
         </label>
         <p class="muted small" id="model-note"></p>
+      </div>
+
+      <div class="queue-wrap" id="queue-wrap" hidden>
+        <p class="queue-head"><span id="queue-count">0 files</span><span class="muted small">one after another</span></p>
+        <ol class="queue" id="queue"></ol>
       </div>
 
       <div class="progress" id="progress-wrap" hidden>
@@ -105,6 +131,7 @@
       <button class="btn btn-primary btn-wide" id="run">Remove watermark</button>
       <button class="btn btn-ghost btn-wide" id="cancel" hidden>Cancel</button>
       <a class="btn btn-download btn-wide" id="download" hidden download>Download result</a>
+      <button class="btn btn-download btn-wide" id="download-all" hidden>Download all</button>
 
       <p class="note" id="status" role="status"></p>
 

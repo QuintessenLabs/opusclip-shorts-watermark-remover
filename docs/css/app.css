@@ -421,3 +421,45 @@ footer a:hover { text-decoration: underline; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+/* ---- batch queue ---- */
+.queue-wrap { margin-bottom: 14px; }
+.queue-head { display: flex; justify-content: space-between; align-items: baseline; margin: 0 0 6px; font-weight: 600; font-size: 0.9rem; }
+.queue {
+  list-style: none; margin: 0; padding: 0; max-height: 240px; overflow-y: auto;
+  border: 1px solid var(--line); border-radius: 10px;
+}
+.queue li {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; align-items: center;
+  padding: 7px 10px; font-size: 0.82rem; border-bottom: 1px solid var(--line);
+}
+.queue li:last-child { border-bottom: 0; }
+.queue .q-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue .q-state { opacity: 0.7; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.queue li.active { background: rgba(124, 92, 255, 0.12); }
+.queue li.done .q-state { opacity: 1; }
+.queue li.failed .q-state { color: var(--error); opacity: 1; }
+.queue a { color: var(--accent); }
+
+/* ---- user-marked areas ---- */
+.areas { margin: 4px 0 12px; }
+.areas-head { display: flex; justify-content: space-between; align-items: center; font-size: 0.9rem; }
+.btn-sm { padding: 4px 10px; font-size: 0.8rem; }
+.btn-sm.on { background: rgba(255, 170, 60, 0.18); border-color: rgba(255, 170, 60, 0.7); }
+.areas-list { list-style: none; margin: 6px 0 0; padding: 0; }
+.areas-list li { display: flex; justify-content: space-between; align-items: center; font-size: 0.8rem; padding: 3px 0; }
+.areas-list button { background: none; border: 0; color: var(--error); cursor: pointer; font-size: 0.9rem; }
+.area-layer { position: absolute; inset: 0; pointer-events: none; }
+.canvas-wrap.drawing { cursor: crosshair; touch-action: none; }
+.canvas-wrap.drawing .area-layer { pointer-events: none; }
+.area-box {
+  position: absolute; border: 1.5px dashed rgba(255, 170, 60, 0.95);
+  background: rgba(255, 170, 60, 0.16); border-radius: 3px;
+}
+.area-box span {
+  position: absolute; left: 0; top: -18px; font-size: 10.5px; padding: 1px 5px;
+  background: rgba(12, 10, 24, 0.9); color: #ffd7a0; border-radius: 3px;
+}
+
+/* The [hidden] attribute must win over .btn and other display rules. */
+[hidden] { display: none !important; }

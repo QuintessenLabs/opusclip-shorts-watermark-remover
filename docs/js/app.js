@@ -3,6 +3,7 @@ import * as video from './video.js';
 import { MODELS } from './model-cache.js';
 import { createDetector } from './watermark.js';
 import { badgeRect } from './geometry.js';
+import { buildSlots } from './video.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -18,11 +19,20 @@ const els = {
   outline: $('badge-outline'),
   showMask: $('show-mask'),
   temporal: $('temporal'),
+  badgeAuto: $('badge-auto'),
+  markArea: $('mark-area'),
+  areasList: $('areas-list'),
+  areaLayer: $('area-layer'),
+  speed: $('speed'),
   model: $('model'),
   modelNote: $('model-note'),
   run: $('run'),
   cancel: $('cancel'),
   download: $('download'),
+  downloadAll: $('download-all'),
+  queueWrap: $('queue-wrap'),
+  queue: $('queue'),
+  queueCount: $('queue-count'),
   reset: $('reset'),
   progressWrap: $('progress-wrap'),
   bar: $('bar'),
@@ -40,6 +50,9 @@ const state = {
   resultURL: null,
   controller: null,
   loadToken: 0,
+  areas: [],           // user-marked areas, frame fractions {x,y,w,h}; kept across files
+  drawing: false,
+  queue: [],           // batch: [{ file, li, url, filename }]
 };
 
 const ctx = els.preview.getContext('2d');
@@ -64,6 +77,12 @@ function showModelNote() {
   try { localStorage.setItem('opusclip-model', els.model.value); } catch { /* storage blocked */ }
 }
 els.model.addEventListener('change', showModelNote);
+
+try { els.speed.value = localStorage.getItem('opusclip-speed') || 'balanced'; } catch { /* storage blocked */ }
+if (!els.speed.value) els.speed.value = 'balanced';
+els.speed.addEventListener('change', () => {
+  try { localStorage.setItem('opusclip-speed', els.speed.value); } catch { /* storage blocked */ }
+});
 showModelNote();
 
 /* ---------------------------- file intake ---------------------------- */
@@ -76,7 +95,7 @@ els.dropzone.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPick(); }
 });
 els.file.addEventListener('change', () => {
-  if (els.file.files?.[0]) load(els.file.files[0]);
+  if (els.file.files?.length) loadMany([...els.file.files]);
 });
 
 for (const evt of ['dragenter', 'dragover']) {
@@ -92,14 +111,49 @@ for (const evt of ['dragleave', 'drop']) {
   });
 }
 els.dropzone.addEventListener('drop', (e) => {
-  const f = e.dataTransfer?.files?.[0];
-  if (f) load(f);
+  const files = [...(e.dataTransfer?.files || [])].filter((f) => /^(video|image)\//.test(f.type) || /\.(mp4|mov|m4v|webm|mkv|png|jpe?g)$/i.test(f.name));
+  if (files.length) loadMany(files);
 });
 
 els.reset.addEventListener('click', reset);
 els.showMask.addEventListener('change', paintOutline);
 
 /* ------------------------------ loading ------------------------------ */
+
+/** One file: the usual single flow. Several: preview the first, list them all, run them in turn. */
+async function loadMany(files) {
+  const first = load(files[0]);   // load() resets synchronously, so the queue is set after it
+  if (files.length > 1) setQueue(files);
+  await first;
+  if (files.length > 1) {
+    els.run.textContent = `Remove watermark from all ${files.length}`;
+    setStatus(`${files.length} files queued. They run one after another; the model loads once.`);
+  }
+}
+
+function setQueue(files) {
+  els.queue.textContent = '';
+  state.queue = files.map((file) => {
+    const li = document.createElement('li');
+    const name = document.createElement('span');
+    name.className = 'q-name';
+    name.textContent = file.name;
+    name.title = file.name;
+    const st = document.createElement('span');
+    st.className = 'q-state';
+    st.textContent = 'waiting';
+    li.append(name, st);
+    els.queue.appendChild(li);
+    return { file, li, st, url: null, filename: null };
+  });
+  els.queueCount.textContent = `${files.length} files`;
+  els.queueWrap.hidden = false;
+}
+
+function setItem(item, cls, text) {
+  item.li.className = cls;
+  item.st.textContent = text;
+}
 
 async function load(file) {
   reset();
@@ -220,6 +274,7 @@ function reportDetection(kind) {
 /* ------------------------------ preview ------------------------------ */
 
 function paintOutline() {
+  renderAreas();
   const on = els.showMask.checked;
   els.outline.hidden = !on;
   if (!on) return;
@@ -245,6 +300,99 @@ function paintOutline() {
 
 window.addEventListener('resize', paintOutline);
 if ('ResizeObserver' in window) new ResizeObserver(paintOutline).observe(els.wrap);
+
+/* ---------------------------- extra areas ---------------------------- */
+
+try { state.areas = JSON.parse(localStorage.getItem('opusclip-areas') || '[]').filter((r) => r && r.w > 0 && r.h > 0); } catch { state.areas = []; }
+try { els.badgeAuto.checked = localStorage.getItem('opusclip-badge') !== 'off'; } catch { /* storage blocked */ }
+els.badgeAuto.addEventListener('change', () => {
+  try { localStorage.setItem('opusclip-badge', els.badgeAuto.checked ? 'on' : 'off'); } catch { /* storage blocked */ }
+});
+
+function saveAreas() {
+  try { localStorage.setItem('opusclip-areas', JSON.stringify(state.areas)); } catch { /* storage blocked */ }
+  renderAreas();
+}
+
+/** Canvas rect relative to the wrap, in CSS px. */
+function canvasBox() {
+  const cr = els.preview.getBoundingClientRect();
+  const wr = els.wrap.getBoundingClientRect();
+  return { left: cr.left - wr.left, top: cr.top - wr.top, width: cr.width, height: cr.height, cr };
+}
+
+function renderAreas(draft) {
+  els.areaLayer.textContent = '';
+  els.areasList.textContent = '';
+  const b = canvasBox();
+  const all = draft ? [...state.areas, draft] : state.areas;
+  all.forEach((r, i) => {
+    if (b.width) {
+      const d = document.createElement('div');
+      d.className = 'area-box';
+      d.style.left = `${b.left + r.x * b.width}px`;
+      d.style.top = `${b.top + r.y * b.height}px`;
+      d.style.width = `${r.w * b.width}px`;
+      d.style.height = `${r.h * b.height}px`;
+      const tag = document.createElement('span');
+      tag.textContent = r === draft ? 'new area' : `area ${i + 1}`;
+      d.appendChild(tag);
+      els.areaLayer.appendChild(d);
+    }
+    if (r === draft) return;
+    const li = document.createElement('li');
+    const w = els.preview.width, h = els.preview.height;
+    li.textContent = w ? `Area ${i + 1} · ${Math.round(r.w * w)} × ${Math.round(r.h * h)} px` : `Area ${i + 1}`;
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.title = 'Remove this area';
+    x.textContent = '✕';
+    x.addEventListener('click', () => { state.areas.splice(i, 1); saveAreas(); });
+    li.appendChild(x);
+    els.areasList.appendChild(li);
+  });
+}
+
+function setDrawing(on) {
+  state.drawing = on;
+  els.wrap.classList.toggle('drawing', on);
+  els.markArea.classList.toggle('on', on);
+  els.markArea.textContent = on ? 'Drag on the preview… (Esc)' : '+ Mark area';
+}
+els.markArea.addEventListener('click', () => setDrawing(!state.drawing));
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && state.drawing) setDrawing(false); });
+
+let drag = null;
+const frac = (e) => {
+  const { cr } = canvasBox();
+  return {
+    x: Math.min(1, Math.max(0, (e.clientX - cr.left) / cr.width)),
+    y: Math.min(1, Math.max(0, (e.clientY - cr.top) / cr.height)),
+  };
+};
+els.wrap.addEventListener('pointerdown', (e) => {
+  if (!state.drawing || !els.preview.width) return;
+  e.preventDefault();
+  els.wrap.setPointerCapture(e.pointerId);
+  drag = frac(e);
+});
+els.wrap.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  const p = frac(e);
+  renderAreas({ x: Math.min(drag.x, p.x), y: Math.min(drag.y, p.y), w: Math.abs(p.x - drag.x), h: Math.abs(p.y - drag.y) });
+});
+els.wrap.addEventListener('pointerup', (e) => {
+  if (!drag) return;
+  const p = frac(e);
+  const r = { x: Math.min(drag.x, p.x), y: Math.min(drag.y, p.y), w: Math.abs(p.x - drag.x), h: Math.abs(p.y - drag.y) };
+  drag = null;
+  if (r.w * els.preview.width >= 4 && r.h * els.preview.height >= 4) state.areas.push(r);
+  setDrawing(false);
+  saveAreas();
+});
+window.addEventListener('resize', () => renderAreas());
+if ('ResizeObserver' in window) new ResizeObserver(() => renderAreas()).observe(els.wrap);
+renderAreas();
 
 /* ------------------------------- run -------------------------------- */
 
@@ -275,7 +423,12 @@ els.run.addEventListener('click', async () => {
   if (!state.file) return;
   els.run.disabled = true;
   els.model.disabled = true;
+  els.speed.disabled = true;
+  els.badgeAuto.disabled = true;
+  els.markArea.disabled = true;
+  setDrawing(false);
   els.download.hidden = true;
+  els.downloadAll.hidden = true;
   els.cancel.hidden = false;
   els.progressWrap.hidden = false;
   state.controller = new AbortController();
@@ -284,10 +437,11 @@ els.run.addEventListener('click', async () => {
     setStatus('Starting the model…');
     await ensureModel();
 
-    if (state.kind === 'image') {
-      await runImage();
+    if (state.queue.length > 1) {
+      await runBatch();
     } else {
-      await runVideo();
+      const r = state.kind === 'image' ? await runImage() : await runVideo();
+      if (r) offerDownload(r.blob, r.filename);
     }
   } catch (err) {
     if (err?.name === 'AbortError') {
@@ -297,10 +451,74 @@ els.run.addEventListener('click', async () => {
       setStatus(err.message || 'Something went wrong.', true);
     }
   } finally {
-    els.run.disabled = false;
+    els.run.disabled = state.queue.length > 1 && state.queue.every((it) => it.url || it.skipped);
     els.model.disabled = false;
+    els.speed.disabled = false;
+    els.badgeAuto.disabled = false;
+    els.markArea.disabled = false;
     els.cancel.hidden = true;
     state.controller = null;
+  }
+});
+
+async function runBatch() {
+  const todo = state.queue.filter((it) => !it.url && !it.skipped);
+  let done = state.queue.length - todo.length, failed = 0;
+  for (const item of todo) {
+    if (state.controller.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    const n = state.queue.indexOf(item) + 1;
+    setItem(item, 'active', 'working…');
+    item.li.scrollIntoView({ block: 'nearest' });
+    els.name.textContent = item.file.name;
+    try {
+      state.file = item.file;
+      if (item.file.type.startsWith('image/')) {
+        await loadImage(item.file);
+      } else {
+        state.kind = 'video';
+        els.info.textContent = `file ${n} of ${state.queue.length}`;
+      }
+      const r = state.kind === 'image'
+        ? await runImage()
+        : await runVideo((pct) => { item.st.textContent = `${pct}%`; });
+      if (!r) { item.skipped = true; setItem(item, 'done', 'no badge'); done++; continue; }
+      item.url = URL.createObjectURL(r.blob);
+      item.filename = r.filename;
+      const a = document.createElement('a');
+      a.href = item.url;
+      a.download = r.filename;
+      a.textContent = 'download';
+      setItem(item, 'done', '');
+      item.st.appendChild(a);
+      done++;
+    } catch (err) {
+      if (err?.name === 'AbortError') { setItem(item, '', 'cancelled'); throw err; }
+      console.error(item.file.name, err);
+      setItem(item, 'failed', 'failed');
+      item.st.title = err?.message || String(err);
+      failed++;
+    }
+  }
+  els.bar.style.width = '100%';
+  els.progressText.textContent = 'Batch done';
+  setStatus(`Batch done · ${done} of ${state.queue.length} cleaned${failed ? ` · ${failed} failed (hover for the reason)` : ''}.`, failed > 0 && !done);
+  els.downloadAll.hidden = !state.queue.some((it) => it.url);
+  const left = state.queue.filter((it) => !it.url && !it.skipped).length;
+  els.run.textContent = left ? `Retry ${left} remaining` : 'All done';
+  els.run.disabled = !left;
+}
+
+els.downloadAll.addEventListener('click', async () => {
+  // One click per file; the browser may ask once to allow multiple downloads.
+  for (const it of state.queue) {
+    if (!it.url) continue;
+    const a = document.createElement('a');
+    a.href = it.url;
+    a.download = it.filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    await new Promise((r) => setTimeout(r, 400));
   }
 });
 
@@ -308,36 +526,42 @@ els.cancel.addEventListener('click', () => state.controller?.abort());
 
 async function runImage() {
   const w = els.preview.width, h = els.preview.height;
-  const detector = await createDetector(w, h);
-  const { plan } = detector;
-
+  const slots = await buildSlots(w, h, { badge: els.badgeAuto.checked, areas: state.areas });
   ctx.putImageData(state.image, 0, 0);
-  const win = windowPixels(els.preview, detector);
-  const verdict = detector.analyze(win.data, { still: true });
-  if (!verdict.mask) {
+
+  // Read every window from the untouched image first, then fill and composite.
+  const jobs = slots.map((slot) => {
+    const { plan } = slot;
+    slot.winCtx.drawImage(els.preview, plan.x, plan.y, plan.win, plan.win, 0, 0, inpainter.SIZE, inpainter.SIZE);
+    const win = slot.winCtx.getImageData(0, 0, inpainter.SIZE, inpainter.SIZE);
+    return { slot, win, verdict: slot.analyze(win.data, { still: true }) };
+  }).filter((j) => j.verdict.mask);
+
+  if (!jobs.length) {
     els.bar.style.width = '100%';
     els.progressText.textContent = 'Nothing to remove';
-    setStatus('No badge pixels found in the expected corner, so the image was left unchanged.');
-    return;
+    setStatus('No badge found and no areas marked, so the image was left unchanged.');
+    return null;
   }
 
   setStatus('Inpainting…');
   els.bar.style.width = '35%';
-  const filled = await inpainter.fill(win.data, verdict.mask);
-
-  const overlay = new OffscreenCanvas(inpainter.SIZE, inpainter.SIZE);
-  overlay.getContext('2d').putImageData(
-    new ImageData(inpainter.buildOverlay(filled, verdict.mask), inpainter.SIZE, inpainter.SIZE), 0, 0);
-  ctx.imageSmoothingEnabled = plan.win !== inpainter.SIZE;
-  ctx.drawImage(overlay, 0, 0, inpainter.SIZE, inpainter.SIZE, plan.x, plan.y, plan.win, plan.win);
+  for (const { slot, win, verdict } of jobs) {
+    const filled = await inpainter.fill(win.data, verdict.mask);
+    slot.overlayCtx.putImageData(
+      new ImageData(inpainter.buildOverlay(filled, verdict.mask), inpainter.SIZE, inpainter.SIZE), 0, 0);
+    ctx.imageSmoothingEnabled = slot.plan.win !== inpainter.SIZE;
+    ctx.drawImage(slot.overlay, 0, 0, inpainter.SIZE, inpainter.SIZE, slot.plan.x, slot.plan.y, slot.plan.win, slot.plan.win);
+  }
 
   els.bar.style.width = '100%';
   els.progressText.textContent = 'Done';
   setStatus('Done — download the result.');
-  els.preview.toBlob((blob) => offerDownload(blob, `clean-${state.file.name.replace(/\.[^.]+$/, '')}.png`), 'image/png');
+  const blob = await new Promise((r) => els.preview.toBlob(r, 'image/png'));
+  return { blob, filename: `clean-${state.file.name.replace(/\.[^.]+$/, '')}.png` };
 }
 
-async function runVideo() {
+async function runVideo(onPct) {
   setStatus('Processing every frame…');
   els.progressText.textContent = 'Preparing…';
   els.bar.style.width = '0%';
@@ -346,12 +570,16 @@ async function runVideo() {
     file: state.file,
     canvas: els.preview,
     temporal: els.temporal.checked,
+    speed: els.speed.value,
+    badge: els.badgeAuto.checked,
+    areas: state.areas,
     signal: state.controller.signal,
     onInfo: ({ backend }) => { els.backend.textContent = backend; },
     onProgress: ({ value, fps }) => {
       const pct = Math.min(99, Math.round(value * 100));
       els.bar.style.width = `${pct}%`;
       els.progressText.textContent = `Frame by frame — ${pct}% · ${fps.toFixed(1)} fps`;
+      onPct?.(pct);
     },
   });
 
@@ -359,8 +587,12 @@ async function runVideo() {
   els.bar.style.width = '100%';
   els.progressText.textContent = 'Done';
   const cleaned = stats.settled + stats.anim;
-  setStatus(`Done · ${(blob.size / 1048576).toFixed(1)} MB MP4 · badge removed on ${cleaned} of ${stats.frames} frames · ${audioNote}`);
-  offerDownload(blob, video.outputName(state.file.name));
+  const what = [
+    els.badgeAuto.checked ? `badge removed on ${cleaned} of ${stats.frames} frames` : null,
+    state.areas.length ? `${state.areas.length} marked area${state.areas.length > 1 ? 's' : ''} filled` : null,
+  ].filter(Boolean).join(' · ');
+  setStatus(`Done · ${(blob.size / 1048576).toFixed(1)} MB MP4 · ${what} (model ran ${stats.inferred}×, reused ${stats.reused}×) · ${audioNote}`);
+  return { blob, filename: video.outputName(state.file.name) };
 }
 
 function offerDownload(blob, filename) {
@@ -393,6 +625,11 @@ function reset() {
   state.kind = null;
   state.image = null;
   state.resultURL = null;
+  for (const it of state.queue) if (it.url) URL.revokeObjectURL(it.url);
+  state.queue = [];
+  els.queue.textContent = '';
+  els.queueWrap.hidden = true;
+  els.downloadAll.hidden = true;
 
   els.studio.hidden = true;
   els.dropzone.hidden = false;

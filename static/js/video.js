@@ -19,9 +19,10 @@
  * stepping a <video> element frame by frame at an assumed 30 fps.
  */
 
-import { createDetector } from './watermark.js';
+import { createDetector, dilate } from './watermark.js';
 import * as inpainter from './inpainter.js';
 import { demux } from './demux.js';
+import { planArea } from './regions.js';
 
 const MUXER_URL = 'https://cdn.jsdelivr.net/npm/mp4-muxer@5.2.1/build/mp4-muxer.mjs';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -146,6 +147,7 @@ async function openSource(file, signal) {
           fps: src.fps,
           total: src.video.samples.length,
           frames: webcodecsFrames(src, cfg, signal),
+          pipelined: true,
           audio: src.audio,
         };
       }
@@ -167,6 +169,9 @@ async function openSource(file, signal) {
  * @param {string} [o.modelId]                model id the caller already init()ed
  * @param {HTMLCanvasElement} [o.canvas]      reuse the preview canvas as the output surface
  * @param {boolean} [o.temporal]              median-smooth the fill while the badge is static
+ * @param {'quality'|'balanced'|'turbo'} [o.speed]  reuse the last fill while the picture around the badge is still
+ * @param {boolean} [o.badge]                 auto-remove the OpusClip badge (default true)
+ * @param {{x:number,y:number,w:number,h:number}[]} [o.areas]  extra user-marked areas, as frame fractions
  * @param {(p:{phase:string, value:number, fps:number}) => void} [o.onProgress]
  * @param {(i:{backend:string}) => void} [o.onInfo]
  * @param {AbortSignal} [o.signal]
@@ -174,6 +179,7 @@ async function openSource(file, signal) {
 export async function processVideo(o) {
   const { file, onProgress, onInfo, signal } = o;
   const temporal = o.temporal !== false;
+  const preset = inpainter.SPEED_PRESETS[o.speed] || inpainter.SPEED_PRESETS.balanced;
 
   const muxerMod = await import(MUXER_URL).catch((e) => { throw new Error(`Could not load the MP4 muxer: ${e?.message || e}`); });
   if (typeof VideoEncoder === 'undefined') {
@@ -192,26 +198,23 @@ export async function processVideo(o) {
   outCtx.fillStyle = '#000';
   outCtx.fillRect(0, 0, width, height);
 
-  const detector = await createDetector(width, height);
-  const { plan } = detector;
-  outCtx.imageSmoothingEnabled = plan.win !== inpainter.SIZE;
-
-  const winCanvas = new OffscreenCanvas(inpainter.SIZE, inpainter.SIZE);
-  const winCtx = winCanvas.getContext('2d', { willReadFrequently: true });
-  const overlay = new OffscreenCanvas(inpainter.SIZE, inpainter.SIZE);
-  const overlayCtx = overlay.getContext('2d');
+  const slots = await buildSlots(width, height, { badge: o.badge !== false, areas: o.areas || [] });
+  if (!slots.length) throw new Error('Nothing to remove: the OpusClip badge is off and no areas are marked.');
 
   /* ---- encoder + muxer ---- */
   const fps = Math.max(1, Math.round(source.fps));
   const bitrate = Math.round(Math.min(18_000_000, Math.max(6_000_000, width * height * fps * 0.09)));
   const candidates = ['avc1.640033', 'avc1.64002a', 'avc1.4d002a', 'avc1.4d0033', 'avc1.42002a'];
   let videoConfig = null;
-  for (const codec of candidates) {
-    const cfg = { codec, width, height, bitrate, framerate: fps, avc: { format: 'avc' } };
-    try {
-      const support = await VideoEncoder.isConfigSupported(cfg);
-      if (support.supported) { videoConfig = support.config || cfg; break; }
-    } catch { /* try the next profile */ }
+  // Hardware encoders are several times faster than the software fallback at 1080x1920.
+  search: for (const hardwareAcceleration of ['prefer-hardware', 'no-preference']) {
+    for (const codec of candidates) {
+      const cfg = { codec, width, height, bitrate, framerate: fps, avc: { format: 'avc' }, hardwareAcceleration };
+      try {
+        const support = await VideoEncoder.isConfigSupported(cfg);
+        if (support.supported) { videoConfig = support.config || cfg; break search; }
+      } catch { /* try the next profile */ }
+    }
   }
   if (!videoConfig) throw new Error('This browser has no H.264 encoder available (WebCodecs).');
 
@@ -237,37 +240,82 @@ export async function processVideo(o) {
   onInfo?.({ backend: `${inpainter.getModelId()} · ${inpainter.getBackend()} · ${videoConfig.codec}` });
 
   /* ---- per-frame work ---- */
-  const stats = { frames: 0, settled: 0, anim: 0, none: 0 };
-  const ring = [];
+  const stats = { frames: 0, settled: 0, anim: 0, none: 0, inferred: 0, reused: 0 };
   let lastKey = -Infinity;
   const t0 = performance.now();
 
-  async function handle(item) {
-    outCtx.drawImage(item.draw, 0, 0, width, height);
+  // The model runs one job at a time, but the CPU work around it (decode, read
+  // the windows, detect, composite, encode) overlaps with it: while the GPU
+  // fills frame N, frame N+1 is already read and its jobs are queued, so the
+  // GPU goes straight on. Frames are still composited and encoded strictly in
+  // order, and every fill belongs to its own frame.
+  let gpuChain = Promise.resolve();
+  const runModel = (rgba, mask) => {
+    const job = gpuChain.then(() => inpainter.fill(rgba, mask));
+    gpuChain = job.catch(() => {});
+    return job;
+  };
 
-    winCtx.drawImage(item.draw, plan.x, plan.y, plan.win, plan.win, 0, 0, inpainter.SIZE, inpainter.SIZE);
-    const win = winCtx.getImageData(0, 0, inpainter.SIZE, inpainter.SIZE);
-    const verdict = detector.analyze(win.data);
-    stats[verdict.state]++;
+  /** Stage 1 (in order): per slot, read the window, detect, decide infer / reuse / skip. */
+  function prepare(item) {
+    const parts = slots.map((slot) => {
+      const { plan } = slot;
+      slot.winCtx.drawImage(item.draw, plan.x, plan.y, plan.win, plan.win, 0, 0, inpainter.SIZE, inpainter.SIZE);
+      const win = slot.winCtx.getImageData(0, 0, inpainter.SIZE, inpainter.SIZE);
+      const verdict = slot.analyze(win.data);
+      if (slot.detector) stats[verdict.state]++;
 
-    if (verdict.mask) {
-      let filled = await inpainter.fill(win.data, verdict.mask);
-
-      if (verdict.state === 'settled' && temporal) {
-        ring.push(filled);
-        if (ring.length > 3) ring.shift();
-        if (ring.length === 3 && inpainter.patchMotion(ring[1], ring[2], verdict.mask) < 4) {
-          filled = inpainter.temporalMedian(ring, verdict.mask);
+      let job = null;               // 'reuse' | Promise<filled> | null
+      if (verdict.mask) {
+        const settled = verdict.state === 'settled';
+        if (settled && slot.ref && inpainter.canReuse(inpainter.bandChange(win.data, slot.ref, slot.band), slot.reuseAge, preset)) {
+          slot.reuseAge++;
+          stats.reused++;
+          job = 'reuse';
+        } else {
+          job = runModel(win.data, verdict.mask);
+          job.catch(() => {});      // surfaced in finish()
+          stats.inferred++;
+          slot.ref = settled ? win.data : null;
+          slot.reuseAge = 0;
         }
       } else {
-        ring.length = 0;
+        slot.ref = null;
       }
+      return { slot, verdict, job };
+    });
+    return { item, parts };
+  }
 
-      overlayCtx.putImageData(new ImageData(inpainter.buildOverlay(filled, verdict.mask), inpainter.SIZE, inpainter.SIZE), 0, 0);
-      outCtx.drawImage(overlay, 0, 0, inpainter.SIZE, inpainter.SIZE, plan.x, plan.y, plan.win, plan.win);
-    } else {
-      ring.length = 0;
-    }
+  /** Stage 2 (in order): composite every fill over the frame and encode it. */
+  async function finish({ item, parts }) {
+    const fills = [];
+    for (const p of parts) fills.push(p.job && p.job !== 'reuse' ? await p.job : null);
+
+    outCtx.drawImage(item.draw, 0, 0, width, height);
+    parts.forEach(({ slot, verdict }, idx) => {
+      let filled = fills[idx];
+      if (!verdict.mask) { slot.ring.length = 0; return; }
+      if (filled) {
+        if (verdict.state === 'settled' && temporal) {
+          slot.ring.push(filled);
+          if (slot.ring.length > 3) slot.ring.shift();
+          if (slot.ring.length === 3 && inpainter.patchMotion(slot.ring[1], slot.ring[2], verdict.mask) < 4) {
+            filled = inpainter.temporalMedian(slot.ring, verdict.mask);
+          }
+        } else if (verdict.state !== 'settled') {
+          slot.ring.length = 0;
+        }
+        const box = inpainter.maskBox(verdict.mask);
+        slot.overlayCtx.clearRect(0, 0, inpainter.SIZE, inpainter.SIZE);
+        slot.overlayCtx.putImageData(new ImageData(inpainter.buildOverlay(filled, verdict.mask, box), inpainter.SIZE, inpainter.SIZE),
+          0, 0, box.x0, box.y0, box.x1 - box.x0 + 1, box.y1 - box.y0 + 1);
+      }
+      // 'reuse': the slot's overlay canvas still holds its last fill, which is still right.
+      const { plan } = slot;
+      outCtx.imageSmoothingEnabled = plan.win !== inpainter.SIZE;
+      outCtx.drawImage(slot.overlay, 0, 0, inpainter.SIZE, inpainter.SIZE, plan.x, plan.y, plan.win, plan.win);
+    });
 
     while (encoder.encodeQueueSize > 8 && !encoderError) await sleep(2);
     if (encoderError) throw encoderError;
@@ -278,23 +326,38 @@ export async function processVideo(o) {
     encoder.encode(frame, { keyFrame });
     frame.close();
     stats.frames++;
+    if (stats.frames % 4 === 0 || stats.frames === source.total) {
+      const secs = (performance.now() - t0) / 1000;
+      onProgress?.({ phase: 'encoding', value: stats.frames / (source.total || 1), fps: stats.frames / Math.max(secs, 0.001) });
+    }
   }
 
+  // Frames from the <video> fallback share one element, so they cannot be held
+  // while the next one is read: that path stays one frame at a time.
+  const depth = source.pipelined ? 2 : 0;
+  const pending = [];
   try {
     for await (const item of source.frames) {
       try {
-        await handle(item);
-      } finally {
+        pending.push(prepare(item));
+      } catch (e) {
         item.close();
+        throw e;
       }
-      if (stats.frames % 4 === 0 || stats.frames === source.total) {
-        const secs = (performance.now() - t0) / 1000;
-        onProgress?.({ phase: 'encoding', value: stats.frames / (source.total || 1), fps: stats.frames / Math.max(secs, 0.001) });
+      while (pending.length > depth) {
+        const p = pending.shift();
+        try { await finish(p); } finally { p.item.close(); }
       }
+    }
+    while (pending.length) {
+      const p = pending.shift();
+      try { await finish(p); } finally { p.item.close(); }
     }
     if (encoderError) throw encoderError;
     await encoder.flush();
   } finally {
+    for (const p of pending) p.item.close();
+    pending.length = 0;
     try { if (encoder.state !== 'closed') encoder.close(); } catch { /* noop */ }
   }
 
@@ -317,6 +380,40 @@ export async function processVideo(o) {
   const blob = new Blob([target.buffer], { type: 'video/mp4' });
   console.log(`[video] ${videoConfig.codec}, ${(blob.size / 1048576).toFixed(1)} MB, ${audioNote}`, stats);
   return { blob, mimeType: 'video/mp4', width, height, fps, stats, audioNote };
+}
+
+/**
+ * One "slot" per thing to remove: the OpusClip badge (found per frame by the
+ * detector) and each user-marked area (a fixed mask, treated as always settled
+ * so fill reuse applies to it too). Each slot has its own model window, reuse
+ * state and overlay.
+ */
+export async function buildSlots(width, height, { badge = true, areas = [] } = {}) {
+  const slots = [];
+  const make = (plan, analyze, settledMask, detector = null) => {
+    const winCanvas = new OffscreenCanvas(inpainter.SIZE, inpainter.SIZE);
+    const overlay = new OffscreenCanvas(inpainter.SIZE, inpainter.SIZE);
+    // Band of pixels just outside the mask: while it is unchanged since the
+    // last model run, that fill is still valid and the model is skipped.
+    const band = inpainter.bandIndices(settledMask, dilate(settledMask, Math.max(6, Math.round(8 * plan.m))));
+    slots.push({
+      plan, analyze, detector, band,
+      winCtx: winCanvas.getContext('2d', { willReadFrequently: true }),
+      overlay, overlayCtx: overlay.getContext('2d'),
+      ref: null, reuseAge: 0, ring: [],
+    });
+  };
+  if (badge) {
+    const detector = await createDetector(width, height);
+    make(detector.plan, (rgba, opts) => detector.analyze(rgba, opts), detector.maskSettled, detector);
+  }
+  for (const r of areas) {
+    const a = planArea(r, width, height);
+    if (!a) continue;
+    const verdict = { state: 'settled', mask: a.mask };
+    make(a, () => verdict, a.mask);
+  }
+  return slots;
 }
 
 /** Decide how audio gets into the output. Returns null for "no audio". */
